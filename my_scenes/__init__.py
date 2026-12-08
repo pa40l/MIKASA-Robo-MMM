@@ -16,6 +16,10 @@ from .same_drawer import SameDrawerTask  # noqa: F401
 from .season_dish import SeasonDishTask  # noqa: F401
 from .water_plants import WaterPlantsTask  # noqa: F401
 from .depth_recall_v1 import DepthRecallV1Task  # noqa: F401
+# 2026-12 zone tasks (my_scenes/kitchen_zones.py)
+from .interrupted_cooking import InterruptedCookingTask  # noqa: F401
+from .mirror_assembly import MirrorAssemblyTask  # noqa: F401
+from .inventory_restock import InventoryRestockTask  # noqa: F401
 
 __all__ = [
     "MyRoboCasaScene",
@@ -30,6 +34,9 @@ __all__ = [
     "SameDrawerTask",
     "WaterPlantsTask",
     "DepthRecallV1Task",
+    "InterruptedCookingTask",
+    "MirrorAssemblyTask",
+    "InventoryRestockTask",
     "get_actor_size",
     "degree_to_quanterion",
 ]
