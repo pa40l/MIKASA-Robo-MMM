@@ -5,7 +5,7 @@
 добавлены, откуда они, что замерено и проверено, что осталось открытым. Новые записи сверху.
 Ветка: `pa40l/feat/three-memory-tasks`. Рендеры ключевых моментов: `MIKASA-2/three-tasks-renders/<scene>/`.
 
-## 2026-12-11 — магазин RoboBenchMart, `zone_scene="store"`
+## 2026-12-11 — магазин RoboBenchMart, `zone_scene="store"` (`fec9642`)
 
 - **Источник.** RoboBenchMart (emb-ai, arXiv 2511.10276): генератор дарксторов `dsynth` на ManiSkill3.
   Наш робот `ds_fetch` и контракт камер взяты оттуда же (BIBLE.md). Планировка
