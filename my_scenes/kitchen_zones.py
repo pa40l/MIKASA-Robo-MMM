@@ -40,6 +40,11 @@ of a wall corner (kitchen counter / a console table in the living room, ~5.4 m d
 There the room's walls *do* hide cue points (CPU only; furniture and the robot still
 never do): on the same pan x tilt sweep (861 poses) the frustum alone catches the cue
 from the other dock in 95-237 poses, with walls in none.
+``zone_scene="store"`` is a RoboBenchMart store hall: a packing counter and a display
+table on either side of a row of metal shelving (~5.5 m drive). Facing its station the
+robot never has the other in view (0/861 poses); turned round at the other dock it
+catches a cue block through gaps between products in 168-210 of 861 poses (frustum
+alone 322-372): the shelving is meshed, not solid.
 
 RGB policy observations carry nothing from this module; state-mode extras are fenced
 behind ``obs_mode_struct.use_state`` in each task, as in SameDrawer.

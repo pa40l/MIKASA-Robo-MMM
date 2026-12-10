@@ -31,6 +31,14 @@ COUNTER = "counter_main_main_group"
 COUNTER_DOCK_OFFSET = (0.85, 0.15)
 
 
+def _frame_quat(x_axis, y_axis) -> list:
+    """wxyz quaternion of the frame with these x and y axes (z = x cross y)."""
+    from transforms3d.quaternions import mat2quat
+
+    x, y = np.asarray(x_axis, dtype=float), np.asarray(y_axis, dtype=float)
+    return list(mat2quat(np.stack([x, y, np.cross(x, y)], axis=1)))
+
+
 class ZoneScene:
     """A room for the zone tasks. Subclasses implement `build` (and may override the rest)."""
 
@@ -306,3 +314,206 @@ class ReplicaCADApartmentScene(ZoneScene):
 
 
 register_zone_scene(ReplicaCADApartmentScene)
+
+
+class RoboBenchMartStoreScene(ZoneScene):
+    """A RoboBenchMart store (darkstore) layout: rows of filled shelving in a walled hall.
+
+    Rebuilt from RoboBenchMart's own scene data without their ``dsynth`` package: the
+    layout JSON (`demo_envs`) places each shelving unit; the units are their pre-filled
+    shelf models (``fake_shelves/*.glb``, products baked in), loaded as static actors
+    with the pose the layout gives (scale 1, no origin shift: scene_synthesizer's
+    defaults for fixtures). Walls, floor and ceiling are planes with their textures.
+    Articulated fixtures (freezers, URDF) and the layout's "active" shelf are left out.
+
+    Both stations are counter-height boxes (as in kitchen 102), near the west end of the
+    metal shelving row at y = 3.85 (x 11.15-20.5): a packing counter in the south aisle,
+    against the south row (the robot faces south), with a back panel for the recipe cards;
+    and a display table north of the row (the robot stands with its back to the row and
+    faces north). Each station is behind the robot and behind the row seen from the other
+    dock; the drive round the row's west end is ~5.5 m. No shelving unit is removed.
+    The hall's walls and its shelving units hide cue points (`occluders`); the units get
+    triangle-mesh collision, so a camera still sees through the gaps between their boards
+    and products: from the other dock with the base turned round, 168-210 of 861 head
+    poses catch a cue block (frustum alone 322-372); facing the station, none.
+
+    Assets: ``hf download emb-ai/RoboBenchMart_assets`` and ``emb-ai/RoboBenchMart_demo_envs``
+    (datasets) into ``<MS_ASSET_DIR>/scene_datasets/robobenchmart/{assets,demo_envs}``.
+    Code MIT; the datasets' cards carry no licence (the products are SketchFab models).
+    """
+
+    name = "store"
+    layout = "pick_to_basket/layout_data_pick_to_basket_1_c018431d_0.json"
+    height = 2.7  # RoboBenchMart's DEFAULT_ROOM_HEIGHT
+    fake_shelves = {
+        "fixtures.shelf": ("shelf_fake_1", "shelf_fake_2", "shelf_fake_3"),
+        "fixtures.shelf_metal": ("shelf_metal_fake_1", "shelf_metal_fake_2"),
+        "fixtures.small_shelf_two_sided": ("small_shelf_two_sided_fake_1", "small_shelf_two_sided_fake_2"),
+    }
+    static_fixtures = {"fixtures.pile_of_pallets": "pile_of_pallets.glb",
+                       "fixtures.pallets_and_boxes": "pallets_and_boxes.glb"}
+    wall_texture = "textures/walls"   # first file, sorted
+    floor_texture = "textures/floors"
+    ceiling_texture = "textures/ceilings"
+    #: Station boxes: centre (x, y) and the direction from the robot into the box. The
+    #: counter stands 3 cm off the south row (front face y = 1.575); the table's dock
+    #: leaves 0.375 m between the base and the y = 3.85 row (north face y = 4.125).
+    counter_xy: tuple = (12.3, 1.855)
+    counter_inward: tuple = (0.0, -1.0)
+    table_xy: tuple = (12.3, 5.655)
+    table_inward: tuple = (0.0, 1.0)
+    #: Back panel on the counter's far edge (height over the top, thickness), for the cards.
+    counter_panel: tuple = (0.55, 0.02)
+    #: Shelving units within this margin of a station box or dock are not built (m).
+    clear_margin: float = 0.02
+
+    overview = ((12.0, 3.6, 14.0), (12.0, 3.61, 0.0))
+    overview_fov = 0.52
+    overview_near = 11.4  # clips everything above 2.6 m: the ceiling
+    overview_up = (0.0, 1.0, 0.0)
+    overview_size = (1280, 800)
+
+    def _root(self):
+        from pathlib import Path
+
+        from mani_skill import ASSET_DIR
+
+        root = Path(ASSET_DIR) / "scene_datasets/robobenchmart"
+        if not (root / "assets").exists() or not (root / "demo_envs").exists():
+            raise FileNotFoundError(f"{root}/assets and demo_envs missing (see the class docstring)")
+        return root
+
+    def _stations(self) -> dict:
+        cfg = self.env.cfg
+        stations = {}
+        for name, xy, inward in (("counter", self.counter_xy, self.counter_inward),
+                                 ("table", self.table_xy, self.table_inward)):
+            t_in = np.array([*inward, 0.0])
+            c = np.array([*xy, cfg.table_height])
+            edge = c - t_in * cfg.table_depth / 2
+            dock = edge[:2] - t_in[:2] * cfg.dock_standoff
+            stations[name] = dict(dock=np.array([dock[0], dock[1], math.atan2(t_in[1], t_in[0])]), edge=edge,
+                                  inward=t_in, top=cfg.table_height, back=None)
+        # Cards hang 2 mm in front of the counter's back panel.
+        stations["counter"]["back"] = cfg.table_depth - self.counter_panel[1] - 0.002
+        return stations
+
+    def _box(self, name, half, pose, color=None, texture=None, collision=True, repeat=None):
+        builder = self.env.scene.create_actor_builder()
+        mat = sapien.render.RenderMaterial(base_color=list(color or (1, 1, 1, 1)))
+        if texture is not None:
+            mat.base_color_texture = sapien.render.RenderTexture2D(filename=str(texture), srgb=True)
+        if repeat is None:
+            builder.add_box_visual(half_size=half, material=mat)
+        else:  # a tiled plane on the box's +z face, facing outward
+            builder.add_plane_repeated_visual(pose=sapien.Pose([0, 0, half[2] + 1e-3], [0, 0, 1, 0]),
+                                              half_size=half[:2], mat=mat, texture_repeat=repeat)
+        if collision:
+            builder.add_box_collision(half_size=half)
+        builder.initial_pose = pose
+        return builder.build_static(name=name)
+
+    def _blocked(self, x, y, l, w, vertical, stations) -> bool:
+        """True if a unit's footprint comes within `clear_margin` of a station box or dock."""
+        hx, hy = (w / 2, l / 2) if vertical else (l / 2, w / 2)
+        cfg, m = self.env.cfg, self.clear_margin
+        for st in stations.values():
+            c = st["edge"][:2] + st["inward"][:2] * cfg.table_depth / 2
+            bx, by = ((cfg.table_depth / 2, cfg.table_length / 2) if abs(st["inward"][0]) > 0.5
+                      else (cfg.table_length / 2, cfg.table_depth / 2))
+            for (cx, cy), (ex, ey) in ((c, (bx, by)), (st["dock"][:2], (0.40, 0.40))):
+                if abs(x - cx) < hx + ex + m and abs(y - cy) < hy + ey + m:
+                    return True
+        return False
+
+    def build(self) -> dict:
+        import json
+
+        env, cfg = self.env, self.env.cfg
+        root = self._root()
+        assets = root / "assets"
+        data = json.loads((root / "demo_envs" / self.layout).read_text())
+        sx, sy, h = float(data["size_x"]), float(data["size_y"]), self.height
+        self.size = (sx, sy)
+        stations = self._stations()
+
+        def first(sub):
+            return sorted((assets / sub).iterdir())[0]
+
+        self.walls = []
+        floor = env.scene.create_actor_builder()
+        fmat = sapien.render.RenderMaterial()
+        fmat.base_color_texture = sapien.render.RenderTexture2D(filename=str(first(self.floor_texture)), srgb=True)
+        floor.add_plane_repeated_visual(pose=sapien.Pose(q=[0, 0, 1, 0]), half_size=[sx / 2, sy / 2], mat=fmat,
+                                        texture_repeat=[sx / 2, sy / 2])
+        floor.add_plane_collision(pose=sapien.Pose(q=[0.7071068, 0, -0.7071068, 0]))
+        floor.initial_pose = sapien.Pose([sx / 2, sy / 2, 0.0])
+        self.floor = floor.build_static(name="store_floor")
+        self.floor.set_collision_group_bit(group=2, bit_idx=30, bit=1)  # ds_fetch wheels ignore it
+        t = 0.05
+        up = (0, 0, 1)
+        # (name, half extents, centre, box x axis, box y axis): the box's +z faces the hall.
+        for name, half, p, ax, ay in (
+                ("wall_south", [sx / 2, h / 2, t], [sx / 2, -t, h / 2], (-1, 0, 0), up),
+                ("wall_north", [sx / 2, h / 2, t], [sx / 2, sy + t, h / 2], (1, 0, 0), up),
+                ("wall_west", [sy / 2, h / 2, t], [-t, sy / 2, h / 2], (0, 1, 0), up),
+                ("wall_east", [sy / 2, h / 2, t], [sx + t, sy / 2, h / 2], (0, -1, 0), up)):
+            self.walls.append(self._box(name, half, sapien.Pose(p, _frame_quat(ax, ay)),
+                                        texture=first(self.wall_texture), repeat=[half[0] / 1.5, half[1] / 1.5]))
+        self.ceiling = self._box("store_ceiling", [sx / 2, sy / 2, t],
+                                 sapien.Pose([sx / 2, sy / 2, h + t], _frame_quat((1, 0, 0), (0, -1, 0))),
+                                 texture=first(self.ceiling_texture), repeat=[sx / 4, sy / 4], collision=False)
+
+        self.shelves, self.removed = [], []
+        layout = data["layout_data"]
+        for i, f in enumerate(layout.get("inactive_shelvings", []) + layout.get("scene_fixtures", [])):
+            vertical = f["orientation"] == "vertical"
+            if self._blocked(f["x"], f["y"], f["l"], f["w"], vertical, stations):
+                self.removed.append(f["name"])
+                continue
+            if f["asset_name"] in self.fake_shelves:
+                fakes = self.fake_shelves[f["asset_name"]]
+                path = assets / "fake_shelves" / f"{fakes[i % len(fakes)]}.glb"
+            elif f["asset_name"] in self.static_fixtures:
+                path = assets / self.static_fixtures[f["asset_name"]]
+            else:  # articulated (URDF) fixtures are not built
+                self.removed.append(f["name"])
+                continue
+            yaw = 3.14 / 2 if vertical else 0.0  # RoboBenchMart's own angle
+            b = env.scene.create_actor_builder()
+            b.add_visual_from_file(str(path))
+            b.add_nonconvex_collision_from_file(str(path))
+            b.initial_pose = sapien.Pose([f["x"], f["y"], 0.0], [math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)])
+            self.shelves.append(b.build_static(name=f"store_{i}_{path.stem}"))
+
+        for name, st in stations.items():
+            c = st["edge"] + st["inward"] * cfg.table_depth / 2
+            yaw = math.atan2(st["inward"][1], st["inward"][0])
+            half = np.array([cfg.table_depth / 2, cfg.table_length / 2, cfg.table_height / 2])
+            builder = env.scene.create_actor_builder()
+            body = sapien.render.RenderMaterial(base_color=[0.30, 0.33, 0.38, 1.0])
+            top_mat = sapien.render.RenderMaterial(base_color=[0.86, 0.84, 0.78, 1.0])
+            builder.add_box_collision(half_size=half)
+            builder.add_box_visual(half_size=half - [0.0, 0.0, 0.02], material=body, pose=sapien.Pose([0, 0, -0.02]))
+            builder.add_box_visual(half_size=[half[0], half[1], 0.02], material=top_mat,
+                                   pose=sapien.Pose([0, 0, half[2] - 0.02]))
+            if name == "counter":  # back panel along the far edge (local +x is inward)
+                ph, pt = self.counter_panel
+                panel = [pt / 2, half[1], ph / 2]
+                pose = sapien.Pose([half[0] - pt / 2, 0, half[2] + ph / 2])
+                builder.add_box_collision(half_size=panel, pose=pose)
+                builder.add_box_visual(half_size=panel, material=sapien.render.RenderMaterial(
+                    base_color=[0.93, 0.93, 0.90, 1.0]), pose=pose)
+            builder.initial_pose = sapien.Pose([c[0], c[1], cfg.table_height / 2],
+                                               [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)])
+            setattr(self, f"{name}_box", builder.build_static(name=f"store_{name}"))
+        return stations
+
+    def initialize(self, env_idx):
+        pass  # everything in the hall is static
+
+    def occluders(self) -> set:
+        return {e for a in self.walls + self.shelves for e in a._objs}
+
+
+register_zone_scene(RoboBenchMartStoreScene)
