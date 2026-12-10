@@ -592,3 +592,231 @@ class RoboBenchMartStoreScene(ZoneScene):
 
 
 register_zone_scene(RoboBenchMartStoreScene)
+
+
+class HSSDHouseScene(ZoneScene):
+    """An HSSD house: scene ``108736635_177263256`` of the Habitat Synthetic Scenes Dataset.
+
+    HSSD (Khanna et al., 2023) is the house set of the Habitat 3.0 / PARTNR line. This
+    house comes from ``ai-habitat/hab3_bench_assets`` (folder ``hab3-hssd``: the three
+    static HSSD houses Habitat 3.0 benchmarks in): one storey, four rooms and two
+    bathrooms round an open kitchen-and-living hall, 11.9 x 13.6 m, 2.8 m high, 126
+    static objects. The Habitat files are read directly, with the convention ManiSkill's
+    ReplicaCAD builder uses: the y-up glTF turned +90 deg about x, each object at
+    ``Pose(q) * Pose(translation, rotation)``, ``non_uniform_scale`` as the mesh scale,
+    the render glb for the look and the object's ``.collider.glb`` as triangle-mesh
+    collision. All objects are static.
+
+    The counter station is the kitchen's east run (worktop 0.951 m, front edge x = -0.74,
+    wall behind at x = -0.062); the robot faces east. The table station is the chest of
+    drawers against the west wall of the south-west bedroom (top 0.959 m, front edge
+    x = -11.185, y 2.18-3.89); the robot faces west. The docks are 9.3 m apart; the drive
+    goes through the bedroom door (x = -7.62, y 1.7-2.6). The stage's walls hide cue
+    points (`occluders`). Edges and tops were measured by raycasts on the built scene.
+
+    HSSD objects in a station's work volume are not built (here: the hanging planter
+    over the kitchen run). Rugs (under 12 cm high, over 0.4 m across) do not collide with
+    the robot's base and wheels, as the stage floor does not. One texture of the kitchen model renders
+    magenta in SAPIEN (KTX2/Basis; found by a render scan of the whole house): those two
+    parts of the mesh are drawn plain brushed steel.
+
+    Assets: ``hf download ai-habitat/hab3_bench_assets --repo-type dataset --include
+    "hab3-hssd/*"`` into ``<MS_ASSET_DIR>/scene_datasets/hab3_bench_assets``. Licence
+    CC BY-NC 4.0 (the dataset's README): not for commercial use.
+    """
+
+    name = "hssd"
+    dataset = "scene_datasets/hab3_bench_assets/hab3-hssd"
+    scene_id = "108736635_177263256"
+    #: Counter station: the kitchen's east run, the robot facing +x.
+    counter_y: float = 1.65
+    counter_edge_x: float = -0.74
+    counter_top: float = 0.951
+    counter_wall_x: float = -0.062
+    #: Table station: the bedroom's chest of drawers, the robot facing -x.
+    table_y: float = 3.03
+    table_edge_x: float = -11.185
+    table_top: float = 0.959
+    table_depth: float = 0.51
+    #: Half width (m) of a station's work volume, along the station (props span +/-0.45).
+    work_half_width: float = 0.55
+    #: Mesh parts SAPIEN draws magenta: template -> part indices, and their colour.
+    untextured_parts = {"3bcac30fb6c85be424262960b8909586dc73731b": (4, 10)}
+    untextured_color = (0.62, 0.63, 0.65, 1.0)
+
+    overview = ((-5.87, 2.5, 14.0), (-5.87, 2.51, 0.0))
+    overview_fov = 0.46
+    overview_near = 11.6  # clips everything above 2.4 m: a plan view without the ceiling
+    overview_up = (0.0, 1.0, 0.0)
+    overview_size = (1280, 600)
+
+    def _root(self):
+        from pathlib import Path
+
+        from mani_skill import ASSET_DIR
+
+        root = Path(ASSET_DIR) / self.dataset
+        if not (root / "scenes" / f"{self.scene_id}.scene_instance.json").exists():
+            raise FileNotFoundError(f"{root}/scenes/{self.scene_id}.scene_instance.json missing (see the docstring)")
+        return root
+
+    def _stations(self) -> dict:
+        cfg = self.env.cfg
+        stations = {}
+        for name, x, y, top, sign, back in (
+                ("counter", self.counter_edge_x, self.counter_y, self.counter_top, 1.0,
+                 self.counter_wall_x - self.counter_edge_x - 0.002),
+                ("table", self.table_edge_x, self.table_y, self.table_top, -1.0, None)):
+            inward = np.array([sign, 0.0, 0.0])
+            edge = np.array([x, y, top])
+            dock = edge[:2] - inward[:2] * cfg.dock_standoff
+            stations[name] = dict(dock=np.array([dock[0], dock[1], math.atan2(0.0, sign)]), edge=edge,
+                                  inward=inward, top=top, back=back)
+        return stations
+
+    def _work_volumes(self, stations) -> list:
+        """(station, depth range, z range) boxes, in the station's frame, to keep clear."""
+        depth = {"counter": stations["counter"]["back"], "table": self.table_depth}
+        return [(st, (-0.05, depth[n] + 0.05), (st["top"] + 0.01, st["top"] + 1.0)) for n, st in stations.items()]
+
+    def _in_work_volume(self, verts, stations) -> bool:
+        for st, (d0, d1), (z0, z1) in self._work_volumes(stations):
+            if verts[:, 2].min() < st["top"] - 0.02:  # the furniture under the top stays
+                continue
+            inward = np.asarray(st["inward"][:2], dtype=float)
+            rel = verts[:, :2] - np.asarray(st["edge"][:2], dtype=float)
+            depth, lateral = rel @ inward, rel @ np.array([inward[1], -inward[0]])
+            inside = ((depth >= d0) & (depth <= d1) & (np.abs(lateral) <= self.work_half_width)
+                      & (verts[:, 2] >= z0) & (verts[:, 2] <= z1))
+            if inside.any():
+                return True
+        return False
+
+    def build(self) -> dict:
+        import json
+
+        import trimesh
+        from transforms3d.quaternions import axangle2quat
+
+        env, root = self.env, self._root()
+        stations = self._stations()
+        configs = {p.name[: -len(".object_config.json")]: p for p in (root / "objects").rglob("*.object_config.json")}
+        data = json.loads((root / "scenes" / f"{self.scene_id}.scene_instance.json").read_text())
+        q = axangle2quat([1, 0, 0], np.deg2rad(90))  # Habitat is y-up
+
+        template = root / f"{data['stage_instance']['template_name']}.stage_config.json"
+        stage = template.parent / json.loads(template.read_text())["render_asset"]
+        b = env.scene.create_actor_builder()
+        b.add_visual_from_file(str(stage))
+        b.add_nonconvex_collision_from_file(str(stage))
+        b.initial_pose = sapien.Pose(q=q)
+        self.stage = b.build_static(name="hssd_stage")
+        self.stage.set_collision_group_bit(group=2, bit_idx=30, bit=1)  # wheels ignore the floor
+
+        self.objects, self.removed = [], []
+        for i, inst in enumerate(data["object_instances"]):
+            key = inst["template_name"].rsplit("/", 1)[-1]
+            path = configs[key]
+            ocfg = json.loads(path.read_text())
+            visual = path.parent / ocfg["render_asset"]
+            collision = path.parent / ocfg.get("collision_asset", ocfg["render_asset"])
+            scale = list(inst.get("non_uniform_scale", [1.0, 1.0, 1.0]))
+            pose = sapien.Pose(q=q) * sapien.Pose(inst["translation"], inst.get("rotation", [1.0, 0.0, 0.0, 0.0]))
+            mesh = trimesh.load(str(collision), force="mesh")
+            verts = trimesh.transform_points(mesh.vertices * np.asarray(scale), pose.to_transformation_matrix())
+            if self._in_work_volume(verts, stations):
+                self.removed.append(key)
+                continue
+            b = env.scene.create_actor_builder()
+            b.add_visual_from_file(str(visual), scale=scale)
+            b.add_nonconvex_collision_from_file(str(collision), scale=scale)
+            b.initial_pose = pose
+            actor = b.build_static(name=f"hssd_{i}_{key[:8]}")
+            extent = verts.max(axis=0) - verts.min(axis=0)
+            if verts[:, 2].max() < 0.12 and extent[:2].min() > 0.4:  # a rug: the base drives over it
+                actor.set_collision_group_bit(group=2, bit_idx=30, bit=1)
+                actor.set_collision_group_bit(group=2, bit_idx=31, bit=1)
+            for k in self.untextured_parts.get(key, ()):
+                for entity in actor._objs:
+                    body = entity.find_component_by_type(sapien.render.RenderBodyComponent)
+                    part = [p for s in body.render_shapes for p in s.parts][k]
+                    part.material.base_color_texture = None
+                    part.material.base_color = list(self.untextured_color)
+            self.objects.append(actor)
+        return stations
+
+    def initialize(self, env_idx):
+        pass  # the house is static
+
+    def occluders(self) -> set:
+        return set(self.stage._objs)
+
+
+register_zone_scene(HSSDHouseScene)
+
+
+class RoboCasaGalleyScene(ZoneScene):
+    """RoboCasa kitchen 49 (layout 4 "galley", style 1): two parallel runs, a 1.9 m aisle.
+
+    The counter station is on the east run, on ``counter_right`` just south of the stove
+    (worktop 0.92 m, front edge x = 2.545, wall behind); the robot faces east. The table
+    station is the west run opposite (``counter_left``, between the sink and the knife
+    block), the robot facing west and 0.45 m further south, so the docks are 0.81 m
+    apart, back to back: each station is behind the robot at the other, as in kitchen
+    102, but both are real RoboCasa counters. Stations come from the fixtures (top =
+    ``pos z + size z / 2``, edge = half the depth in front of the centre); the wall
+    behind the counter is ``wall_right_room``. The galley has no south wall (the floor
+    ends at y = -5.64): a plain one closes it, as in kitchen 102.
+
+    The room ignores the env's ``scene_idx`` (kitchen 102's 0 by default) and always
+    builds kitchen 49. No partitions: the cue test is the frustum alone.
+    """
+
+    name = "galley"
+    scene_idx = 49
+    #: Stations: (RoboCasa counter fixture, dock y).
+    counter_at = ("counter_right_main_group", -3.30)
+    table_at = ("counter_left_group", -3.75)
+    wall_behind_counter = "wall_right_room"
+
+    overview = ((1.6, -5.5, 3.6), (1.6, -2.3, 0.6))  # over the south wall's top (3 m)
+    overview_fov = 1.05
+
+    def build(self) -> dict:
+        env, cfg = self.env, self.env.cfg
+        self.builder = RoboCasaSceneBuilder(env)
+        self.builder.build([self.scene_idx] * env.num_envs)
+        env.scene_builder = self.builder
+        fixtures = self.builder.scene_data[0]["fixtures"]
+        floor = next(f for n, f in fixtures.items() if type(f).__name__ == "Floor" and "backing" not in n)
+        fpos, fsize = np.asarray(floor.pos, dtype=float), np.asarray(floor.size, dtype=float)
+
+        stations = {}
+        for name, (fixture, y) in (("counter", self.counter_at), ("table", self.table_at)):
+            f = require_get_fixture(self.builder, fixtures, fixture, scene_idx=self.scene_idx)
+            top_c, _, across = (np.asarray(v, dtype=float) for v in counter_frame(f))
+            inward = across if float((top_c[:2] - fpos[:2]) @ across[:2]) > 0 else -across
+            half_depth = float(np.asarray(f.size)[1]) / 2.0
+            # The near edge, on the line through the dock: the counter's front plane at y.
+            front = top_c - inward * half_depth
+            edge = np.array([front[0], y, top_c[2]]) if abs(inward[0]) > 0.5 else np.array([y, front[1], top_c[2]])
+            dock = edge[:2] - inward[:2] * cfg.dock_standoff
+            stations[name] = dict(dock=np.array([dock[0], dock[1], math.atan2(inward[1], inward[0])]), edge=edge,
+                                  inward=inward, top=float(top_c[2]), back=None)
+        wall = fixtures[self.wall_behind_counter]
+        c = stations["counter"]
+        wall_face = float(np.asarray(wall.pos)[0]) - float(np.asarray(wall.size)[2]) * float(np.sign(c["inward"][0]))
+        c["back"] = float((wall_face - c["edge"][0]) * c["inward"][0]) - 0.002
+
+        south = fpos[1] - fsize[1]  # Floor.size is a half extent
+        fx0, fx1 = fpos[0] - fsize[0], fpos[0] + fsize[0]
+        b = env.scene.create_actor_builder()
+        whalf = [(fx1 - fx0) / 2 + 0.1, 0.05, 1.5]
+        b.add_box_collision(half_size=whalf)
+        b.add_box_visual(half_size=whalf, material=sapien.render.RenderMaterial(base_color=[0.80, 0.78, 0.74, 1.0]))
+        b.initial_pose = sapien.Pose([(fx0 + fx1) / 2, south - 0.05, 1.5])
+        self.south_wall = b.build_static(name="south_wall")
+        return stations
+
+
+register_zone_scene(RoboCasaGalleyScene)

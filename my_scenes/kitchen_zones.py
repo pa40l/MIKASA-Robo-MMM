@@ -47,6 +47,14 @@ catches a cue block through gaps between products in 168-210 of 861 poses (frust
 alone 322-372): the shelving is meshed, not solid. The store also has a third station,
 ``shelf`` (an empty RoboBenchMart unit in the south row), which InventoryRestock uses
 in place of the counter, with RoboBenchMart product models as dynamic bodies.
+``zone_scene="hssd"`` is an HSSD house (one of Habitat 3.0's benchmark houses): the
+kitchen's east run and a chest of drawers in a bedroom, docks 9.3 m apart with the
+bedroom wall between. The other station is beyond `view_max_distance`, so from the other
+dock no head pose sees the cue (0/861), the base turned round included.
+``zone_scene="galley"`` is RoboCasa kitchen 49 (galley): the stations are the two facing
+runs, docks 0.81 m apart back to back, no partition. Facing its station at the other
+dock the robot catches the cue only with the head tilted down to its limit (2-19 of 861
+poses, all at tilt 1.45 rad); turned round, in 367-482.
 
 RGB policy observations carry nothing from this module; state-mode extras are fenced
 behind ``obs_mode_struct.use_state`` in each task, as in SameDrawer.
