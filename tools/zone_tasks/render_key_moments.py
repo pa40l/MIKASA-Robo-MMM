@@ -37,6 +37,16 @@ from planners.oracle.head_tracking import HeadTracker
 FONT = "/System/Library/Fonts/Supplemental/Arial.ttf"
 FONT_BOLD = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
 HEADS = ("left_base_camera_link", "right_base_camera_link")
+#: Captions per room: station -> (name, "on it", "to it", "at it", extra). Set in main().
+PLACES = {
+    "kitchen102": {"table": ("обеденный стол", "на обеденном столе", "к обеденному столу", "у обеденного стола",
+                             "у робота за спиной"),
+                   "counter": ("столешница", "на столешнице", "к столешнице", "у столешницы", "на фартуке")},
+    "apt0": {"table": ("консольный столик", "на столике в гостиной", "в гостиную", "в гостиной",
+                       "за углом стены, со стойки не видно"),
+             "counter": ("кухонная стойка", "на кухонной стойке", "на кухню", "на кухне", "на стене над стойкой")},
+}
+PLACE = PLACES["kitchen102"]
 
 
 # ------------------------------------------------------------------ cameras --
@@ -47,11 +57,10 @@ def with_cameras(cls, overview_res, close_res):
     class Render(cls):
         @property
         def _default_human_render_camera_configs(self):
-            W, H = overview_res
+            W, H = self.zone_scene.overview_size or overview_res
             cw, ch = close_res
-            eye, target = self.zone_scene.overview
-            cams = [CameraConfig("overview", sapien_utils.look_at(eye=list(eye), target=list(target)),
-                                 W, H, 0.80, 0.01, 100)]
+            zs = self.zone_scene
+            cams = [CameraConfig("overview", zs.overview_pose(), W, H, zs.overview_fov, zs.overview_near, 100)]
             for st in ("counter", "table"):
                 # Nearly top-down onto the workspace, in front of the robot's head.
                 eye = self.station_point(st, 0.0, 0.04, 0.95)
@@ -208,13 +217,13 @@ def mirror(args, out):
     dock(env, "table", model_c)
     imgs = shoot(env)
     moments.append(("1_cue_model", imgs, dict(cue_in_view=bool(env.cue_in_view(env._cue_points())[0]))))
-    rows.append((f"1. Образец на обеденном столе (робот стоит перед ним): красный — {side[model[0]]}, "
+    rows.append((f"1. Образец {PLACE['table'][1]} (робот стоит перед ним): красный — {side[model[0]]}, "
                  f"синий — {side[model[1]]}", [imgs["overview"], imgs["table_side"], imgs["table_top"], imgs[HEADS[0]], imgs[HEADS[1]]]))
 
     dock(env, "counter", build_c)
     imgs = shoot(env)
     moments.append(("2_build_zone", imgs, dict(cue_in_view=bool(env.cue_in_view(env._cue_points())[0]))))
-    rows.append(("2. Робот уехал к столешнице: пустая доска и два кубика, образца в камерах нет",
+    rows.append((f"2. Робот уехал {PLACE['counter'][2]}: пустая доска и два кубика, образца в камерах нет",
                  [imgs["overview"], imgs["counter_side"], imgs["counter_top"], imgs[HEADS[0]], imgs[HEADS[1]]]))
 
     top = env._board_top["counter"] + env.cfg.block_half + 0.0005
@@ -254,13 +263,13 @@ def restock(args, out):
     dock(env, "counter", shelf_c)
     imgs = shoot(env)
     moments.append(("1_cue_shelf", imgs, dict(cue_in_view=bool(env.cue_in_view(env._cue_points())[0]))))
-    rows.append((f"1. Полка у столешницы: {shelf_txt}", [imgs["overview"], imgs["counter_side"], imgs["counter_top"], imgs[HEADS[0]],
+    rows.append((f"1. Полка {PLACE['counter'][3]}: {shelf_txt}", [imgs["overview"], imgs["counter_side"], imgs["counter_top"], imgs[HEADS[0]],
                                                           imgs[HEADS[1]]]))
 
     dock(env, "table", tray_c)
     imgs = shoot(env)
     moments.append(("2_storage", imgs, dict(cue_in_view=bool(env.cue_in_view(env._cue_points())[0]))))
-    rows.append(("2. Склад на обеденном столе: по одной штуке каждого типа, полки в камерах нет",
+    rows.append((f"2. Склад {PLACE['table'][1]}: по одной штуке каждого типа, полки в камерах нет",
                  [imgs["overview"], imgs["table_side"], imgs["table_top"], imgs[HEADS[0]], imgs[HEADS[1]]]))
 
     dock(env, "counter", shelf_c)
@@ -299,7 +308,7 @@ def cooking(args, out):
     dock(env, "counter", work)
     imgs = shoot(env)
     moments.append(("1_recipe", imgs, {}))
-    rows.append((f"1. Рецепт на фартуке: {rec_txt}; кастрюля, три банки, лампа выключена",
+    rows.append((f"1. Рецепт {PLACE['counter'][4]}: {rec_txt}; кастрюля, три банки, лампа выключена",
                  [imgs["wall"], imgs["counter_side"], imgs["counter_top"], imgs[HEADS[0]], imgs[HEADS[1]]]))
 
     # After m adds the lamp lights: the task's own counters, then its lamp switch.
@@ -315,7 +324,7 @@ def cooking(args, out):
     dock(env, "table", cup_p)
     imgs = shoot(env)
     moments.append(("3_errand_cup", imgs, {}))
-    rows.append(("3. Поручение: чашка на обеденном столе, у робота за спиной",
+    rows.append((f"3. Поручение: чашка {PLACE['table'][1]}, {PLACE['table'][4]}",
                  [imgs["overview"], imgs["table_side"], imgs["table_top"], imgs[HEADS[0]], imgs[HEADS[1]]]))
 
     coaster = env.coaster_pos.cpu().numpy().copy()
@@ -357,6 +366,8 @@ def main():
     ap.add_argument("--close-w", type=int, default=960)
     ap.add_argument("--close-h", type=int, default=720)
     args = ap.parse_args()
+    global PLACE
+    PLACE = PLACES[args.scene]
     args.out.mkdir(parents=True, exist_ok=True)
     logs = {}
     for name in args.tasks.split(","):

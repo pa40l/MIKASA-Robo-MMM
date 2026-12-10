@@ -33,6 +33,14 @@ tasks latch ``cue_revisited`` when a cue point enters a frustum after the base h
 the zone.
 That latch is part of every task's success predicate.
 
+Other rooms (``gym.make(..., zone_scene=NAME)``, `my_scenes/zone_scenes.py`): the room
+builds the scene and reports the stations; everything above holds per room.
+``zone_scene="apt0"`` is ReplicaCAD's apartment, where the stations sit on either side
+of a wall corner (kitchen counter / a console table in the living room, ~5.4 m drive).
+There the room's walls *do* hide cue points (CPU only; furniture and the robot still
+never do): on the same pan x tilt sweep (861 poses) the frustum alone catches the cue
+from the other dock in 95-237 poses, with walls in none.
+
 RGB policy observations carry nothing from this module; state-mode extras are fenced
 behind ``obs_mode_struct.use_state`` in each task, as in SameDrawer.
 """
@@ -48,7 +56,6 @@ import torch
 
 from mani_skill.envs.sapien_env import BaseEnv
 from mani_skill.sensors.camera import CameraConfig
-from mani_skill.utils import sapien_utils
 from mani_skill.utils.geometry.rotation_conversions import quaternion_to_matrix
 from mani_skill.utils.structs import Actor, Pose
 
@@ -147,9 +154,8 @@ class KitchenZonesTask(AssistedGraspTask, BaseEnv):
     @property
     def _default_human_render_camera_configs(self):
         # The room's overview: both zones and the way between them.
-        eye, target = self.zone_scene.overview
-        pose = sapien_utils.look_at(eye=list(eye), target=list(target))
-        return CameraConfig("render_camera", pose, 512, 512, 1.1, 0.01, 100)
+        zs = self.zone_scene
+        return CameraConfig("render_camera", zs.overview_pose(), 512, 512, 1.1, zs.overview_near, 100)
 
     # ---------------------------------------------------------------- load --
 
@@ -300,10 +306,13 @@ class KitchenZonesTask(AssistedGraspTask, BaseEnv):
         """`(n,)` True where any of `points` `(n, k, 3)` lies inside either head frustum.
 
         ManiSkill cameras look along their pose's +x (y left, z up); the images are
-        square, so the fov bounds both image axes. Occlusion is ignored on purpose:
-        "could be seen" is the conservative reading for a no-peeking rule.
+        square, so the fov bounds both image axes. Furniture, props and the robot never
+        hide a point: "could be seen" is the conservative reading for a no-peeking rule.
+        Only a room's walls do (`ZoneScene.occluders`, CPU only): in a room without
+        partitions, such as kitchen 102, the test is the frustum alone.
         """
         seen = torch.zeros(points.shape[0], dtype=torch.bool, device=points.device)
+        occluders = self.zone_scene.occluders() if not self.scene.gpu_sim_enabled else set()
         for p, R, fov in self.head_camera_poses():
             rel = points - p[:, None, :]
             local = torch.einsum("nji,nkj->nki", R, rel)  # R^T (point - camera)
@@ -311,8 +320,34 @@ class KitchenZonesTask(AssistedGraspTask, BaseEnv):
             t = math.tan(fov / 2)
             dist = torch.linalg.norm(rel, dim=-1)
             inside = (x > 0.05) & (y.abs() < t * x) & (z.abs() < t * x) & (dist < self.cfg.view_max_distance)
+            if occluders and inside.any():
+                inside = inside & ~self._walled_off(p, rel, dist, inside, occluders)
             seen |= inside.any(dim=-1)
         return seen
+
+    def _walled_off(self, cam_p, rel, dist, mask, occluders) -> torch.Tensor:
+        """`(n, k)` True where a wall (an entity in `occluders`) lies between camera and point.
+
+        A raycast returns only the closest hit, so the ray is re-cast from just past every
+        non-wall hit (furniture, props, the robot) until it reaches a wall or the point. A
+        ray that starts inside a convex body hits it at distance 0; it then steps 5 cm.
+        """
+        out = torch.zeros_like(mask)
+        px, cam_p, rel, dist = self.scene.px, cam_p.cpu().numpy(), rel.cpu().numpy(), dist.cpu().numpy()
+        for i, k in zip(*np.nonzero(mask.cpu().numpy())):
+            d = float(dist[i, k])
+            u = (rel[i, k] / d).astype(np.float32)
+            travelled = 0.0
+            while travelled < d - 0.03:
+                start = (cam_p[i] + u * travelled).astype(np.float32)
+                hit = px.raycast(start, u, d - travelled - 0.03)
+                if hit is None:
+                    break
+                if hit.component.entity in occluders and hit.distance > 1e-4:
+                    out[i, k] = True
+                    break
+                travelled += float(hit.distance) + 0.01 if hit.distance > 1e-4 else 0.05
+        return out
 
     def base_xy(self) -> torch.Tensor:
         return self.agent.base_link.pose.p[:, :2]

@@ -19,7 +19,9 @@ import math
 
 import numpy as np
 import sapien
+import torch
 
+from mani_skill.utils import sapien_utils
 from mani_skill.utils.scene_builder.robocasa.scene_builder import RoboCasaSceneBuilder
 
 from utils.robocasa_utils import counter_frame, dock_pose_for, require_get_fixture
@@ -33,8 +35,18 @@ class ZoneScene:
     """A room for the zone tasks. Subclasses implement `build` (and may override the rest)."""
 
     name: str = ""
-    #: Default human-render camera: (eye, target), world frame.
+    #: Default human-render camera: (eye, target), world frame; its fov (rad), near plane
+    #: (m) and up vector. A near plane past the ceiling gives a cut-away plan view.
     overview: tuple = ((0.0, 0.0, 2.5), (1.0, 0.0, 0.7))
+    overview_fov: float = 0.80
+    overview_near: float = 0.01
+    overview_up: tuple = (0.0, 0.0, 1.0)
+    #: (width, height) of the key-moment renderer's overview; None = the renderer's default.
+    overview_size: tuple | None = None
+
+    def overview_pose(self):
+        eye, target = self.overview
+        return sapien_utils.look_at(eye=list(eye), target=list(target), up=list(self.overview_up))
 
     def __init__(self, env):
         self.env = env
@@ -48,6 +60,10 @@ class ZoneScene:
         """Reset the room's own objects (the task places the robot and its props)."""
         if self.builder is not None:
             self.builder.initialize(env_idx)
+
+    def occluders(self) -> set:
+        """SAPIEN entities that hide the cue from the head cameras (walls); empty = none."""
+        return set()
 
 
 class Kitchen102Scene(ZoneScene):
@@ -132,3 +148,161 @@ ZONE_SCENES: dict[str, type[ZoneScene]] = {Kitchen102Scene.name: Kitchen102Scene
 def register_zone_scene(cls: type[ZoneScene]) -> type[ZoneScene]:
     ZONE_SCENES[cls.name] = cls
     return cls
+
+
+class ReplicaCADApartmentScene(ZoneScene):
+    """ReplicaCAD ``apt_0``: the apartment ManiSkill-HAB trains Fetch in, with the room's walls.
+
+    The apartment is open-plan; the kitchen's south wall (north face y = -4.12, from the
+    west wall to x = 0.34) is what separates the stations. The counter station is the
+    flat run of the kitchen counter between the sink and the fridge (top 0.869 m, front
+    edge x = -1.855, wall behind at x = -2.52); the robot faces west. The table station
+    is a counter-height console table (our box, as in kitchen 102) against the living
+    room's west wall (x = 0.339); the robot faces west there too. Each station is hidden
+    from the other's dock by that wall corner (sight lines pass >= 0.3 m behind it), and
+    the drive between the docks (~5.4 m) goes round it. All numbers were measured in the
+    built scene (drop tests on the counter, raycasts on the stage).
+
+    ReplicaCAD's own clutter is kept, except the objects that stand where a station's
+    props, table or dock go; the coffee table is moved 0.45 m east so the base fits at
+    the table dock.
+
+    Built with ManiSkill's `ReplicaCADSceneBuilder` (assets: ``python -m
+    mani_skill.utils.download_asset ReplicaCAD``). Its `initialize` only knows the stock
+    ``fetch`` robot, so this class resets the room itself and the task places the robot.
+    """
+
+    name = "apt0"
+    config = "apt_0.scene_instance.json"
+    #: Counter station: dock y along the kitchen counter (sink rim ends at -1.75, the
+    #: fridge starts at -2.87; props span +/-0.45 m); the robot faces -x (west).
+    counter_y: float = -2.27
+    #: Kitchen counter front edge (x) and top height (z), from drop tests.
+    counter_edge_x: float = -1.855
+    counter_top: float = 0.869
+    #: Plane of the recipe cards, 2 mm in front of the wall behind the counter (x = -2.52).
+    counter_wall_x: float = -2.518
+    #: Table station: the box's centre (x, y), 5 mm off the living room's west wall,
+    #: and the direction from the robot into it.
+    table_xy: tuple = (0.594, -6.70)
+    table_inward: tuple = (-1.0, 0.0)
+    #: ReplicaCAD objects within this margin of a station's work area are not built (m).
+    clear_margin: float = 0.10
+    #: ReplicaCAD objects moved in the world xy plane: template basename -> (dx, dy) (m).
+    nudges = {"frl_apartment_table_03": (0.45, 0.0)}
+
+    overview = ((0.95, -4.35, 13.5), (0.95, -4.34, 0.0))
+    overview_fov = 0.58
+    overview_near = 11.1  # clips everything above 2.4 m: a plan view without the ceiling
+    overview_up = (0.0, 1.0, 0.0)  # north up
+    overview_size = (960, 1000)
+
+    def _stations(self) -> dict:
+        cfg = self.env.cfg
+        inward = np.array([-1.0, 0.0, 0.0])
+        edge = np.array([self.counter_edge_x, self.counter_y, self.counter_top])
+        dock = edge[:2] - inward[:2] * cfg.dock_standoff
+        stations = {"counter": dict(dock=np.array([dock[0], dock[1], math.pi]), edge=edge, inward=inward,
+                                    top=self.counter_top, back=float(self.counter_edge_x - self.counter_wall_x))}
+        t_in = np.array([*self.table_inward, 0.0])
+        t_c = np.array([*self.table_xy, cfg.table_height])
+        t_edge = t_c - t_in * cfg.table_depth / 2
+        t_dock = t_edge[:2] - t_in[:2] * cfg.dock_standoff
+        stations["table"] = dict(dock=np.array([t_dock[0], t_dock[1], math.atan2(t_in[1], t_in[0])]), edge=t_edge,
+                                 inward=t_in, top=cfg.table_height, back=None)
+        return stations
+
+    def _keep_out(self, stations) -> list:
+        """World-frame (centre xy, half extents along (right, inward), z range) to clear."""
+        cfg, m = self.env.cfg, self.clear_margin
+        c = stations["counter"]
+        boxes = [(c["edge"][:2] + c["inward"][:2] * 0.35, (0.50 + m, 0.35 + m), (c["top"] - 0.05, c["top"] + 0.8))]
+        t = stations["table"]
+        t_c = t["edge"][:2] + t["inward"][:2] * cfg.table_depth / 2
+        boxes.append((t_c, (cfg.table_length / 2 + m, cfg.table_depth / 2 + m), (-0.1, cfg.table_height + 0.8)))
+        # The docks themselves: nothing where the base stands.
+        for st in stations.values():
+            boxes.append((st["dock"][:2], (0.35, 0.35), (-0.1, 2.0)))
+        return [(b, st) for b, st in zip(boxes, [c, t] + list(stations.values()))]
+
+    def _filtered_config(self, stations) -> str:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from mani_skill import ASSET_DIR
+
+        src = Path(ASSET_DIR) / "scene_datasets/replica_cad_dataset/configs/scenes" / self.config
+        if not src.exists():
+            raise FileNotFoundError(f"{src} missing: python -m mani_skill.utils.download_asset ReplicaCAD")
+        data = json.loads(src.read_text())
+        kept, self.removed = [], []
+        for obj in data["object_instances"]:
+            base = obj["template_name"].rsplit("/", 1)[-1]
+            if base in self.nudges:  # world (dx, dy) -> ReplicaCAD (dx, dz = -dy)
+                dx, dy = self.nudges[base]
+                obj["translation"] = [obj["translation"][0] + dx, obj["translation"][1], obj["translation"][2] - dy]
+            hx, hy, hz = obj["translation"]
+            p = np.array([hx, -hz, hy])  # ReplicaCAD is y-up: (x, y, z) -> (x, -z, y)
+            if any(self._inside(p, box, st) for box, st in self._keep_out(stations)):
+                self.removed.append(base)
+            else:
+                kept.append(obj)
+        data["object_instances"] = kept
+        out = Path(tempfile.gettempdir()) / "mikasa_zone_scenes" / f"{self.name}.{self.config}"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(data))
+        return str(out)  # absolute: the builder's os.path.join keeps it as is
+
+    @staticmethod
+    def _inside(p, box, st) -> bool:
+        (cxy, (hr, hi), (z0, z1)) = box
+        inward = np.asarray(st["inward"][:2], dtype=float)
+        right = np.array([inward[1], -inward[0]])
+        d = p[:2] - np.asarray(cxy, dtype=float)
+        return abs(d @ right) <= hr and abs(d @ inward) <= hi and z0 <= p[2] <= z1
+
+    def build(self) -> dict:
+        from mani_skill.utils.scene_builder.replicacad.scene_builder import ReplicaCADSceneBuilder
+
+        env, cfg = self.env, self.env.cfg
+        stations = self._stations()
+        b = ReplicaCADSceneBuilder(env)
+        b.build_configs = [self._filtered_config(stations)]
+        b._navigable_positions = [None]
+        b.build(0)
+        self.builder = env.scene_builder = b
+
+        t = stations["table"]
+        t_c = t["edge"] + t["inward"] * cfg.table_depth / 2
+        yaw = math.atan2(t["inward"][1], t["inward"][0])
+        half = np.array([cfg.table_depth / 2, cfg.table_length / 2, cfg.table_height / 2])  # depth along inward
+        builder = env.scene.create_actor_builder()
+        wood = sapien.render.RenderMaterial(base_color=[0.40, 0.27, 0.18, 1.0])
+        top_mat = sapien.render.RenderMaterial(base_color=[0.86, 0.82, 0.74, 1.0])
+        builder.add_box_collision(half_size=half)
+        builder.add_box_visual(half_size=half - [0.0, 0.0, 0.02], material=wood, pose=sapien.Pose([0, 0, -0.02]))
+        builder.add_box_visual(half_size=[half[0], half[1], 0.02], material=top_mat,
+                               pose=sapien.Pose([0, 0, half[2] - 0.02]))
+        builder.initial_pose = sapien.Pose([t_c[0], t_c[1], cfg.table_height / 2],
+                                           [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)])
+        self.dining_table = builder.build_static(name="console_table")
+        return stations
+
+    def initialize(self, env_idx):
+        from mani_skill.utils.structs import Articulation
+
+        for obj, pose in self.builder._default_object_poses:
+            obj.set_pose(pose)
+            if isinstance(obj, Articulation):
+                obj.set_qpos(obj.qpos[0] * 0)
+                obj.set_qvel(obj.qvel[0] * 0)
+            else:
+                obj.set_linear_velocity(torch.zeros(3))
+                obj.set_angular_velocity(torch.zeros(3))
+
+    def occluders(self) -> set:
+        return set(self.builder.bg._objs)
+
+
+register_zone_scene(ReplicaCADApartmentScene)
