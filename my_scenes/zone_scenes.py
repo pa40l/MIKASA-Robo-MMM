@@ -69,6 +69,10 @@ class ZoneScene:
         if self.builder is not None:
             self.builder.initialize(env_idx)
 
+    #: Product models a room offers to InventoryRestock: ``((key, absolute glb path), ...)``
+    #: for its three product types (set by `build`), or None for the task's own primitives.
+    products = None
+
     def occluders(self) -> set:
         """SAPIEN entities that hide the cue from the head cameras (walls); empty = none."""
         return set()
@@ -326,12 +330,21 @@ class RoboBenchMartStoreScene(ZoneScene):
     defaults for fixtures). Walls, floor and ceiling are planes with their textures.
     Articulated fixtures (freezers, URDF) and the layout's "active" shelf are left out.
 
-    Both stations are counter-height boxes (as in kitchen 102), near the west end of the
+    A third station, ``shelf``, is a real RoboBenchMart shelving unit left empty
+    (``shelf_woodenglb.glb``, open both sides, boards at 0.16/0.55/0.95/1.35/1.75 m, the
+    next board 0.345 m over the 0.95 one): it replaces one unit of the wooden row at the
+    south wall, east of the counter. InventoryRestock stocks its 0.95 m board with
+    RoboBenchMart product models (`products`) as separate dynamic bodies; the other boards
+    carry static RoboBenchMart products, for the look. MirrorAssembly and
+    InterruptedCooking keep the counter.
+
+    The counter and the table are counter-height boxes (as in kitchen 102), near the west end of the
     metal shelving row at y = 3.85 (x 11.15-20.5): a packing counter in the south aisle,
     against the south row (the robot faces south), with a back panel for the recipe cards;
     and a display table north of the row (the robot stands with its back to the row and
     faces north). Each station is behind the robot and behind the row seen from the other
-    dock; the drive round the row's west end is ~5.5 m. No shelving unit is removed.
+    dock; the drive round the row's west end is ~5.5 m (~6.4 m from the shelf). Only the
+    unit under the shelf station is replaced; no other shelving unit is removed.
     The hall's walls and its shelving units hide cue points (`occluders`); the units get
     triangle-mesh collision, so a camera still sees through the gaps between their boards
     and products: from the other dock with the base turned round, 168-210 of 861 head
@@ -364,6 +377,21 @@ class RoboBenchMartStoreScene(ZoneScene):
     table_inward: tuple = (0.0, 1.0)
     #: Back panel on the counter's far edge (height over the top, thickness), for the cards.
     counter_panel: tuple = (0.55, 0.02)
+    #: Shelf station: the wooden-row unit it replaces (layout x, y), its empty model, the
+    #: stocked board's top (measured on the mesh) and its half depth.
+    shelf_unit: tuple = (14.056, 1.3)
+    shelf_asset = "shelf_woodenglb.glb"
+    shelf_board_top: float = 0.9516
+    shelf_half_depth: float = 0.259
+    #: InventoryRestock's three products: (key, file under assets/), 6-7 cm wide.
+    product_files = (("can", "preprocessed/old_coca_cola_can_rotated.glb"),          # Coca-Cola 0.33 L
+                     ("box", "preprocessed/juice_pack_3d_scan.glb"),                  # Santal pear juice
+                     ("tin", "preprocessed/campbells_chicken_noodle_soup_rotated.glb"))  # Campbell's soup
+    #: Static products on the shelf station's other boards: (board top z, file, pitch along, rows deep).
+    shelf_decor = ((0.1576, "preprocessed/cans_pringles_rotated.glb", 0.075, 3),
+                   (0.5546, "preprocessed/fanta_can_1_rotated.glb", 0.072, 3),
+                   (1.3486, "preprocessed/pepsi_max_can_rotated.glb", 0.072, 3),
+                   (1.7455, "preprocessed/orange_juice_200_ml_rotated.glb", 0.066, 3))
     #: Shelving units within this margin of a station box or dock are not built (m).
     clear_margin: float = 0.02
 
@@ -396,6 +424,12 @@ class RoboBenchMartStoreScene(ZoneScene):
                                   inward=t_in, top=cfg.table_height, back=None)
         # Cards hang 2 mm in front of the counter's back panel.
         stations["counter"]["back"] = cfg.table_depth - self.counter_panel[1] - 0.002
+        sx, sy = self.shelf_unit
+        t_in = np.array([0.0, -1.0, 0.0])  # the robot faces south, into the row
+        edge = np.array([sx, sy + self.shelf_half_depth, self.shelf_board_top])
+        dock = edge[:2] - t_in[:2] * cfg.dock_standoff
+        stations["shelf"] = dict(dock=np.array([dock[0], dock[1], math.atan2(t_in[1], t_in[0])]), edge=edge,
+                                 inward=t_in, top=self.shelf_board_top, back=None)
         return stations
 
     def _box(self, name, half, pose, color=None, texture=None, collision=True, repeat=None):
@@ -417,7 +451,12 @@ class RoboBenchMartStoreScene(ZoneScene):
         """True if a unit's footprint comes within `clear_margin` of a station box or dock."""
         hx, hy = (w / 2, l / 2) if vertical else (l / 2, w / 2)
         cfg, m = self.env.cfg, self.clear_margin
-        for st in stations.values():
+        for name, st in stations.items():
+            if name == "shelf":  # the unit it stands in is replaced, not blocked
+                cx, cy = st["dock"][:2]
+                if abs(x - cx) < hx + 0.40 + m and abs(y - cy) < hy + 0.40 + m:
+                    return True
+                continue
             c = st["edge"][:2] + st["inward"][:2] * cfg.table_depth / 2
             bx, by = ((cfg.table_depth / 2, cfg.table_length / 2) if abs(st["inward"][0]) > 0.5
                       else (cfg.table_length / 2, cfg.table_depth / 2))
@@ -465,9 +504,12 @@ class RoboBenchMartStoreScene(ZoneScene):
                                  texture=first(self.ceiling_texture), repeat=[sx / 4, sy / 4], collision=False)
 
         self.shelves, self.removed = [], []
+        self.products = tuple((k, str(assets / f)) for k, f in self.product_files)
         layout = data["layout_data"]
         for i, f in enumerate(layout.get("inactive_shelvings", []) + layout.get("scene_fixtures", [])):
             vertical = f["orientation"] == "vertical"
+            if abs(f["x"] - self.shelf_unit[0]) < 1e-3 and abs(f["y"] - self.shelf_unit[1]) < 1e-3:
+                continue  # replaced by the shelf station
             if self._blocked(f["x"], f["y"], f["l"], f["w"], vertical, stations):
                 self.removed.append(f["name"])
                 continue
@@ -486,7 +528,10 @@ class RoboBenchMartStoreScene(ZoneScene):
             b.initial_pose = sapien.Pose([f["x"], f["y"], 0.0], [math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)])
             self.shelves.append(b.build_static(name=f"store_{i}_{path.stem}"))
 
+        self._build_shelf_station(assets)
         for name, st in stations.items():
+            if name == "shelf":
+                continue
             c = st["edge"] + st["inward"] * cfg.table_depth / 2
             yaw = math.atan2(st["inward"][1], st["inward"][0])
             half = np.array([cfg.table_depth / 2, cfg.table_length / 2, cfg.table_height / 2])
@@ -508,6 +553,36 @@ class RoboBenchMartStoreScene(ZoneScene):
                                                [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)])
             setattr(self, f"{name}_box", builder.build_static(name=f"store_{name}"))
         return stations
+
+    def _build_shelf_station(self, assets):
+        """The empty wooden unit at `shelf_unit`, its spare boards stocked with static products."""
+        import trimesh
+
+        x, y = self.shelf_unit
+        b = self.env.scene.create_actor_builder()
+        path = str(assets / self.shelf_asset)
+        b.add_visual_from_file(path)
+        b.add_nonconvex_collision_from_file(path)
+        # Static products: one visual per unit, one box collision per row (a robot arm
+        # reaching the stocked board does not pass through them).
+        width = 2 * 0.745
+        for z, f, pitch, rows in self.shelf_decor:
+            fp = str(assets / f)
+            lo, hi = trimesh.load(fp, force="mesh").bounds
+            ext = hi - lo
+            n = int(width // pitch)
+            depth_pitch = (2 * self.shelf_half_depth - 0.04) / rows
+            for r in range(rows):
+                dy = -self.shelf_half_depth + 0.02 + depth_pitch * (r + 0.5)
+                for k in range(n):
+                    dx = -width / 2 + pitch * (k + 0.5)
+                    b.add_visual_from_file(fp, pose=sapien.Pose([dx - (lo[0] + hi[0]) / 2, dy - (lo[1] + hi[1]) / 2,
+                                                                 z - lo[2]]))
+                b.add_box_collision(half_size=[width / 2, ext[1] / 2, ext[2] / 2],
+                                    pose=sapien.Pose([0.0, dy, z + ext[2] / 2]))
+        b.initial_pose = sapien.Pose([x, y, 0.0])
+        self.station_shelf = b.build_static(name="store_station_shelf")
+        self.shelves.append(self.station_shelf)
 
     def initialize(self, env_idx):
         pass  # everything in the hall is static

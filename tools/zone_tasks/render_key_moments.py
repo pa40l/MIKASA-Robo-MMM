@@ -48,7 +48,8 @@ PLACES = {
     "store": {"table": ("выставочный стол", "на выставочном столе", "к выставочному столу", "у выставочного стола",
                         "за рядом стеллажей, от прилавка не видно"),
               "counter": ("упаковочный прилавок", "на прилавке", "к прилавку", "у прилавка",
-                          "на задней панели прилавка")},
+                          "на задней панели прилавка"),
+              "shelf": ("стеллаж", "на стеллаже", "к стеллажу", "на стеллаже у южной стены", "")},
 }
 PLACE = PLACES["kitchen102"]
 
@@ -65,11 +66,17 @@ def with_cameras(cls, overview_res, close_res):
             cw, ch = close_res
             zs = self.zone_scene
             cams = [CameraConfig("overview", zs.overview_pose(), W, H, zs.overview_fov, zs.overview_near, 100)]
-            for st in ("counter", "table"):
-                # Nearly top-down onto the workspace, in front of the robot's head.
+            for st in self.stations:
+                # Nearly top-down onto the workspace, in front of the robot's head; on a
+                # shelf (a board 0.345 m above) from the front, just under the next board.
                 eye = self.station_point(st, 0.0, 0.04, 0.95)
                 target = self.station_point(st, 0.0, 0.30, 0.0)
-                cams.append(CameraConfig(f"{st}_top", sapien_utils.look_at(eye=eye, target=target), cw, ch, 0.85,
+                fov = 0.85
+                if st == "shelf":
+                    eye = self.station_point(st, 0.0, -0.40, 0.31)
+                    target = self.station_point(st, 0.0, 0.16, 0.02)
+                    fov = 1.2
+                cams.append(CameraConfig(f"{st}_top", sapien_utils.look_at(eye=eye, target=target), cw, ch, fov,
                                          0.01, 100))
                 # Oblique view from the robot's right, robot and workspace together.
                 eye = self.station_point(st, 1.05, -0.95, 0.75)
@@ -261,14 +268,18 @@ def restock(args, out):
     shelf_c = env.section_pos[1].cpu().numpy()
     tray_c = env.storage_pos[1].cpu().numpy()
     rows, moments = [], []
-    names_ru = {"can": "красных банок", "box": "жёлтых коробок", "tin": "синих жестянок"}
+    s = env.shelf_station
+    if env.real_products:
+        names_ru = {"can": "банок Coca-Cola", "box": "пакетов сока", "tin": "банок супа Campbell's"}
+    else:
+        names_ru = {"can": "красных банок", "box": "жёлтых коробок", "tin": "синих жестянок"}
     shelf_txt = ", ".join(f"{names_ru[PRODUCTS[k]]} {counts[k]}" for k in range(len(PRODUCTS)))
 
-    dock(env, "counter", shelf_c)
+    dock(env, s, shelf_c)
     imgs = shoot(env)
     moments.append(("1_cue_shelf", imgs, dict(cue_in_view=bool(env.cue_in_view(env._cue_points())[0]))))
-    rows.append((f"1. Полка {PLACE['counter'][3]}: {shelf_txt}", [imgs["overview"], imgs["counter_side"], imgs["counter_top"], imgs[HEADS[0]],
-                                                          imgs[HEADS[1]]]))
+    rows.append((f"1. Полка {PLACE[s][3]}: {shelf_txt}", [imgs["overview"], imgs[f"{s}_side"], imgs[f"{s}_top"],
+                                                      imgs[HEADS[0]], imgs[HEADS[1]]]))
 
     dock(env, "table", tray_c)
     imgs = shoot(env)
@@ -276,21 +287,22 @@ def restock(args, out):
     rows.append((f"2. Склад {PLACE['table'][1]}: по одной штуке каждого типа, полки в камерах нет",
                  [imgs["overview"], imgs["table_side"], imgs["table_top"], imgs[HEADS[0]], imgs[HEADS[1]]]))
 
-    dock(env, "counter", shelf_c)
+    dock(env, s, shelf_c)
     sec = int(env.target_section()[0])
-    right = env.station_right("counter")
+    right = env.station_right(s)
     p = env.section_pos[sec].cpu().numpy() + right * (counts[t] - (env.cfg.max_units - 1) / 2) * env.cfg.unit_pitch
     p = p.astype(np.float32)
-    p[2] = env.stations["counter"]["top"] + float(env._half_h[t]) + 0.0005
-    yaw = env.station_yaw("counter")
+    p[2] = env.stations[s]["top"] + float(env._half_h[t]) + 0.0005
+    yaw = env.station_yaw(s)
     place(env.items[t], p, [math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)])
     info = settle(env, env.cfg.hold_steps + 2)
-    f = flags(info, ("success", "picked", "wrong_item", "restocked_in_section", "left_zone", "cue_revisited"))
+    f = flags(info, ("success", "picked", "wrong_item", "shelf_disturbed", "restocked_in_section", "left_zone",
+                     "cue_revisited"))
     imgs = shoot(env)
     moments.append(("3_goal_restocked", imgs, f))
     rows.append((f"3. Цель: самый редкий товар ({names_ru[PRODUCTS[t]]}) поставлен в свою секцию  →  "
                  f"{'success' if f.get('success') else 'провал'}",
-                 [imgs["overview"], imgs["counter_side"], imgs["counter_top"], imgs[HEADS[0]], imgs[HEADS[1]]]))
+                 [imgs["overview"], imgs[f"{s}_side"], imgs[f"{s}_top"], imgs[HEADS[0]], imgs[HEADS[1]]]))
     env.close()
     return finish(out, "inventory_restock", "InventoryRestock — пополнить самый редкий товар (шанс угадать 1/3)",
                   rows, moments, log)

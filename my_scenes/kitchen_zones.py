@@ -44,7 +44,9 @@ from the other dock in 95-237 poses, with walls in none.
 table on either side of a row of metal shelving (~5.5 m drive). Facing its station the
 robot never has the other in view (0/861 poses); turned round at the other dock it
 catches a cue block through gaps between products in 168-210 of 861 poses (frustum
-alone 322-372): the shelving is meshed, not solid.
+alone 322-372): the shelving is meshed, not solid. The store also has a third station,
+``shelf`` (an empty RoboBenchMart unit in the south row), which InventoryRestock uses
+in place of the counter, with RoboBenchMart product models as dynamic bodies.
 
 RGB policy observations carry nothing from this module; state-mode extras are fenced
 behind ``obs_mode_struct.use_state`` in each task, as in SameDrawer.
