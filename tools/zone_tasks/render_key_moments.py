@@ -49,7 +49,8 @@ def with_cameras(cls, overview_res, close_res):
         def _default_human_render_camera_configs(self):
             W, H = overview_res
             cw, ch = close_res
-            cams = [CameraConfig("overview", sapien_utils.look_at(eye=[4.75, -2.85, 2.65], target=[1.85, -1.35, 0.72]),
+            eye, target = self.zone_scene.overview
+            cams = [CameraConfig("overview", sapien_utils.look_at(eye=list(eye), target=list(target)),
                                  W, H, 0.80, 0.01, 100)]
             for st in ("counter", "table"):
                 # Nearly top-down onto the workspace, in front of the robot's head.
@@ -62,8 +63,9 @@ def with_cameras(cls, overview_res, close_res):
                 target = self.station_point(st, -0.05, -0.15, 0.05)
                 cams.append(CameraConfig(f"{st}_side", sapien_utils.look_at(eye=eye, target=target), cw, ch, 0.9,
                                          0.01, 100))
-            # The backsplash at the counter: recipe cards and the lamp bar over them.
-            wall = self.station_point("counter", 0.05, 0.60, 0.30)
+            # The wall behind the counter: recipe cards and the lamp bar over them.
+            back = self.stations["counter"].get("back") or 0.60
+            wall = self.station_point("counter", 0.05, back, 0.30)
             # From the robot's right, over the counter (straight on, the camera sits in the head).
             eye = self.station_point("counter", 0.42, 0.02, 0.52)
             cams.append(CameraConfig("wall", sapien_utils.look_at(eye=eye, target=wall), cw, ch, 0.95, 0.01, 100))
@@ -75,7 +77,7 @@ def with_cameras(cls, overview_res, close_res):
 
 def make_env(cls, args):
     Render = with_cameras(cls, (args.overview_w, args.overview_h), (args.close_w, args.close_h))
-    return Render(scene_idx=0, sim_backend="cpu", render_backend="cpu", obs_mode="rgb", control_mode="pd_joint_pos",
+    return Render(scene_idx=0, zone_scene=args.scene, sim_backend="cpu", render_backend="cpu", obs_mode="rgb", control_mode="pd_joint_pos",
                   sim_config={"control_freq": 20, "sim_freq": 100}, render_mode="rgb_array",
                   sensor_configs=dict(width=args.head_res, height=args.head_res))
 
@@ -263,7 +265,7 @@ def restock(args, out):
 
     dock(env, "counter", shelf_c)
     sec = int(env.target_section()[0])
-    right = np.array([1.0, 0.0, 0.0])  # counter: the robot's right is +x
+    right = env.station_right("counter")
     p = env.section_pos[sec].cpu().numpy() + right * (counts[t] - (env.cfg.max_units - 1) / 2) * env.cfg.unit_pitch
     p = p.astype(np.float32)
     p[2] = env.stations["counter"]["top"] + float(env._half_h[t]) + 0.0005
@@ -345,6 +347,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--tasks", default="mirror,restock,cooking")
+    ap.add_argument("--scene", default="kitchen102", help="zone scene (my_scenes/zone_scenes.py)")
     ap.add_argument("--mirror-seed", type=int, default=0)
     ap.add_argument("--restock-seed", type=int, default=0)
     ap.add_argument("--cooking-seed", type=int, default=0)

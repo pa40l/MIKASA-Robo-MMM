@@ -218,7 +218,7 @@ class InventoryRestockTask(KitchenZonesTask):
         yaw = self.station_yaw("counter")
         qc = torch.zeros((b, 4), device=dev)
         qc[:, 0], qc[:, 3] = float(np.cos(yaw / 2)), float(np.sin(yaw / 2))
-        right = torch.as_tensor([1.0, 0.0, 0.0], device=dev)  # counter: robot's right is +x
+        right = torch.as_tensor(self.station_right("counter"), dtype=torch.float32, device=dev)
         top = self.stations["counter"]["top"]
         for t in range(T):
             sec = (sections == t).to(torch.int64).argmax(dim=-1)  # section showing type t

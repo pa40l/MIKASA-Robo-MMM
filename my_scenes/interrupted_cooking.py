@@ -178,13 +178,17 @@ class InterruptedCookingTask(KitchenZonesTask):
         self.cup = self.build_prop("cup", shape="cylinder", size=(cfg.cup_radius, cfg.cup_half_height),
                                    color=(0.55, 0.75, 0.95, 1.0), pose=sapien.Pose(self._cup_home_np))
 
-        # Recipe cards on the backsplash: one card actor per (slot, spice), parked unless chosen.
-        wall_y = self._backsplash_y()
+        # Recipe cards on the wall behind the counter: one card actor per (slot, spice),
+        # parked unless chosen. They face the robot; the lamp bar runs along the wall.
+        back = self.stations[c].get("back")
+        assert back is not None, "InterruptedCooking needs a wall behind the counter station"
+        inward = np.asarray(self.stations[c]["inward"], dtype=float)
+        self._card_q = _yaw_quat(math.atan2(-inward[1], -inward[0]))
+        self._lamp_q = _yaw_quat(math.atan2(-inward[0], inward[1]))
         self._card_home_np = []
         self.cards = []  # [slot][spice]
         for k, lateral in enumerate(cfg.card_laterals):
-            p = self.station_point(c, lateral, 0.0, height=cfg.card_height)
-            p[1] = wall_y
+            p = self.station_point(c, lateral, back, height=cfg.card_height)
             self._card_home_np.append(p)
             row = []
             for j, name in enumerate(SPICES):
@@ -192,19 +196,10 @@ class InterruptedCookingTask(KitchenZonesTask):
             self.cards.append(row)
         self._card_home_np = np.stack(self._card_home_np)
         # Lamp: grey (off) and red (on) light bars at the same spot over the cards; one parked.
-        lamp_p = self.station_point(c, cfg.lamp_lateral, 0.0, height=cfg.lamp_height)
-        lamp_p[1] = wall_y - 0.008
+        lamp_p = self.station_point(c, cfg.lamp_lateral, back - 0.008, height=cfg.lamp_height)
         self._lamp_home_np = lamp_p
         self.lamp_off = self._lamp_actor("lamp_off", (0.62, 0.62, 0.60, 1.0), lamp_p, emissive=False)
         self.lamp_on = self._lamp_actor("lamp_on", (1.0, 0.05, 0.02, 1.0), lamp_p, emissive=True)
-
-    def _backsplash_y(self) -> float:
-        fixtures = self.scene_builder.scene_data[0]["fixtures"]
-        wall = fixtures.get("wall_room")
-        if wall is None:  # any back wall: the one with the largest y
-            wall = max((f for n, f in fixtures.items() if type(f).__name__ == "Wall" and "backing" not in n),
-                       key=lambda f: float(f.pos[1]))
-        return float(wall.pos[1]) - float(np.asarray(wall.size)[2]) - 0.002
 
     def _card_actor(self, name, png, p):
         mat = sapien.render.RenderMaterial()
@@ -212,9 +207,8 @@ class InterruptedCookingTask(KitchenZonesTask):
         builder = self.scene.create_actor_builder()
         w = self.cfg.card_width
         builder.add_visual_from_file(filename=str(CARD_OBJ), scale=[w, w, w], material=mat)
-        # Plane faces +x locally; turn it to face the robot (-y), as utils/fridge_picture.py does.
-        q = _yaw_quat(-math.pi / 2)
-        builder.initial_pose = sapien.Pose([p[0], p[1], 1000.0], q)
+        # Plane faces +x locally; turned to face the robot, as utils/fridge_picture.py does.
+        builder.initial_pose = sapien.Pose([p[0], p[1], 1000.0], self._card_q)
         return builder.build_kinematic(name=name)
 
     def _lamp_actor(self, name, color, p, emissive):
@@ -223,7 +217,7 @@ class InterruptedCookingTask(KitchenZonesTask):
             mat.emission = [1.0, 0.1, 0.05, 1.0]
         builder = self.scene.create_actor_builder()
         builder.add_box_visual(half_size=list(self.cfg.lamp_half_size), material=mat)
-        builder.initial_pose = sapien.Pose([p[0], p[1], 1000.0])
+        builder.initial_pose = sapien.Pose([p[0], p[1], 1000.0], self._lamp_q)
         return builder.build_kinematic(name=name)
 
     def _assisted_grasp_objects(self):
@@ -301,7 +295,7 @@ class InterruptedCookingTask(KitchenZonesTask):
             self.holders[j].set_pose(Pose.create_from_pq(p=ring, q=_identity(b, self.device)))
         # The cup on the table, lateral jitter.
         cup = torch.as_tensor(np.stack([self._cup_home_np] * b), dtype=torch.float32, device=self.device)
-        right = torch.as_tensor([-1.0, 0.0], device=self.device)  # table: robot's right is -x
+        right = torch.as_tensor(self.station_right("table")[:2], dtype=torch.float32, device=self.device)
         lat = torch.as_tensor(np.asarray(rng.uniform(-cfg.cup_lateral_range, cfg.cup_lateral_range)).reshape(b),
                               dtype=torch.float32, device=self.device)
         cup[:, :2] += lat[:, None] * right[None]
@@ -324,7 +318,7 @@ class InterruptedCookingTask(KitchenZonesTask):
 
     def _show_cards(self, env_idx):
         b = len(env_idx)
-        q = torch.as_tensor(_yaw_quat(-math.pi / 2), dtype=torch.float32, device=self.device).expand(b, 4)
+        q = torch.as_tensor(self._card_q, dtype=torch.float32, device=self.device).expand(b, 4)
         for k, row in enumerate(self.cards):
             for j, actor in enumerate(row):
                 p = self.card_home[k].expand(b, 3).clone()
@@ -342,7 +336,7 @@ class InterruptedCookingTask(KitchenZonesTask):
         home = torch.as_tensor(self._lamp_home_np, dtype=torch.float32, device=self.device).expand(b, 3)
         park = home.clone()
         park[:, 2] = 1000.0
-        q = _identity(b, self.device)
+        q = torch.as_tensor(self._lamp_q, dtype=torch.float32, device=self.device).expand(b, 4)
         self.lamp_on.set_pose(Pose.create_from_pq(p=torch.where(on[:, None], home, park), q=q))
         self.lamp_off.set_pose(Pose.create_from_pq(p=torch.where(on[:, None], park, home), q=q))
 

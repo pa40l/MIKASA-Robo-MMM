@@ -50,22 +50,13 @@ from mani_skill.envs.sapien_env import BaseEnv
 from mani_skill.sensors.camera import CameraConfig
 from mani_skill.utils import sapien_utils
 from mani_skill.utils.geometry.rotation_conversions import quaternion_to_matrix
-from mani_skill.utils.scene_builder.robocasa.scene_builder import RoboCasaSceneBuilder
 from mani_skill.utils.structs import Actor, Pose
 
 from utils.initial_pose import randomize_initial_joints
 from utils.mikasa.assisted_grasp import AssistedGraspTask
-from utils.robocasa_utils import (
-    counter_frame,
-    dock_pose_for,
-    parking_pose,
-    require_get_fixture,
-    restore_task_tensor,
-)
+from utils.robocasa_utils import parking_pose, restore_task_tensor
 
-COUNTER = "counter_main_main_group"
-#: SameDrawer's apple dock on counter_main: (along, toward) in the counter frame.
-COUNTER_DOCK_OFFSET = (0.85, 0.15)
+from my_scenes.zone_scenes import ZONE_SCENES
 #: The two head cameras, as `robots/fetch/ds_fetch.py` mounts them.
 HEAD_CAMERAS = ("left_base_camera_link", "right_base_camera_link")
 
@@ -123,7 +114,10 @@ def _np32(a):
 
 
 class KitchenZonesTask(AssistedGraspTask, BaseEnv):
-    """Kitchen 102 + dining table, two stations, the camera-frustum test, common latches.
+    """Two stations in a room, the camera-frustum test, common latches.
+
+    The room comes from `my_scenes.zone_scenes` (``zone_scene="kitchen102"`` by default:
+    kitchen 102 plus the dining-table box); it builds the scene and reports the stations.
 
     Subclasses implement `_load_task_objects`, `_allocate_task_buffers`,
     `_initialize_task(env_idx, rng)`, `_start_station()`, `_cue_points()`,
@@ -138,8 +132,10 @@ class KitchenZonesTask(AssistedGraspTask, BaseEnv):
     _task_state_keys: tuple = ()
     _COMMON_STATE_KEYS = ("_robot_start", "left_zone", "cue_revisited", "held_count", "_last_eval_step")
 
-    def __init__(self, *args, robot_uids="ds_fetch", scene_idx: int | None = 0, **kwargs):
+    def __init__(self, *args, robot_uids="ds_fetch", scene_idx: int | None = 0, zone_scene: str = "kitchen102",
+                 **kwargs):
         self.scene_idx = scene_idx
+        self.zone_scene_name = zone_scene
         super().__init__(*args, robot_uids=robot_uids, **kwargs)
 
     # ------------------------------------------------------------- sensors --
@@ -150,8 +146,9 @@ class KitchenZonesTask(AssistedGraspTask, BaseEnv):
 
     @property
     def _default_human_render_camera_configs(self):
-        # High over the south-east corner: both zones and the aisle between them.
-        pose = sapien_utils.look_at(eye=[3.6, -3.3, 2.6], target=[1.9, -1.4, 0.7])
+        # The room's overview: both zones and the way between them.
+        eye, target = self.zone_scene.overview
+        pose = sapien_utils.look_at(eye=list(eye), target=list(target))
         return CameraConfig("render_camera", pose, 512, 512, 1.1, 0.01, 100)
 
     # ---------------------------------------------------------------- load --
@@ -161,70 +158,17 @@ class KitchenZonesTask(AssistedGraspTask, BaseEnv):
 
     def _load_scene(self, options: dict):
         super()._load_scene(options)
-        self.scene_builder = RoboCasaSceneBuilder(self)
-        if self.scene_idx is None:
-            self.scene_builder.build()
-        else:
-            self.scene_builder.build([self.scene_idx] * self.num_envs)
-        self._fix_ds_fetch_collision_bits()
+        if self.zone_scene_name not in ZONE_SCENES:
+            raise ValueError(f"unknown zone_scene {self.zone_scene_name!r}; known: {sorted(ZONE_SCENES)}")
+        self.zone_scene = ZONE_SCENES[self.zone_scene_name](self)
         if self.num_envs != 1:
-            # Every station is computed from env 0's kitchen; a batch of different
-            # kitchens would need per-env stations (not needed: one kitchen, CPU).
+            # Every station is computed once; a batch of different rooms would need
+            # per-env stations (not needed: one room, CPU).
             assert self.scene_idx is not None, "zone tasks need a fixed scene_idx for num_envs > 1"
-
-        fixtures = self.scene_builder.scene_data[0]["fixtures"]
-        counter = require_get_fixture(self.scene_builder, fixtures, COUNTER, scene_idx=self.scene_idx)
-        top_c, along, across = counter_frame(counter)
-        dock_p, dock_yaw = dock_pose_for(self.scene_builder, fixtures, COUNTER,
-                                         offset=COUNTER_DOCK_OFFSET)
-        inward = np.array([math.cos(dock_yaw), math.sin(dock_yaw), 0.0])
-        top_z = float(top_c[2])
-        # The near edge on the dock's line: walk inward from the dock by the standoff
-        # the counter really has (measured from the counter's own extent).
-        half_depth = float(np.asarray(counter.size)[1]) / 2.0
-        edge_dist = float(np.dot(np.asarray(top_c[:2]) - dock_p[:2], inward[:2])) - half_depth
-        counter_edge = np.array([dock_p[0], dock_p[1], top_z]) + inward * edge_dist
-        counter_edge[2] = top_z
-        self.stations = {
-            "counter": dict(dock=np.array([dock_p[0], dock_p[1], dock_yaw]),
-                            edge=counter_edge, inward=inward, top=top_z),
-        }
-
-        # The dining table: a static box at the open south side, its near edge facing
-        # the counter. Placed from the floor fixture, so it stays inside the room.
-        floor = next(f for name, f in fixtures.items()
-                     if type(f).__name__ == "Floor" and "backing" not in name)
-        fpos, fsize = np.asarray(floor.pos, dtype=float), np.asarray(floor.size, dtype=float)
-        south = fpos[1] - fsize[1]  # Floor.size is a half extent (kitchen 102: y -3.04)
-        cfg = self.cfg
-        ty = south + cfg.table_south_gap + cfg.table_depth / 2
-        tx = cfg.table_center_x
-        half = np.array([cfg.table_length / 2, cfg.table_depth / 2, cfg.table_height / 2])
-        builder = self.scene.create_actor_builder()
-        wood = sapien.render.RenderMaterial(base_color=[0.55, 0.38, 0.24, 1.0])
-        top_mat = sapien.render.RenderMaterial(base_color=[0.86, 0.82, 0.74, 1.0])
-        builder.add_box_collision(half_size=half)
-        builder.add_box_visual(half_size=half - [0.0, 0.0, 0.02], material=wood,
-                               pose=sapien.Pose([0, 0, -0.02]))
-        builder.add_box_visual(half_size=[half[0], half[1], 0.02], material=top_mat,
-                               pose=sapien.Pose([0, 0, half[2] - 0.02]))
-        builder.initial_pose = sapien.Pose([tx, ty, cfg.table_height / 2])
-        self.dining_table = builder.build_static(name="dining_table")
-        t_inward = np.array([0.0, -1.0, 0.0])
-        t_edge = np.array([tx, ty + cfg.table_depth / 2, cfg.table_height])
-        t_dock = t_edge[:2] - t_inward[:2] * cfg.dock_standoff
-        self.stations["table"] = dict(dock=np.array([t_dock[0], t_dock[1], -math.pi / 2]),
-                                      edge=t_edge, inward=t_inward, top=cfg.table_height)
-        # Kitchen 102 has no south wall: looking at the table, the head cameras saw the
-        # void beyond the floor. Close the room with a plain wall along the floor's edge.
-        fx0, fx1 = fpos[0] - fsize[0], fpos[0] + fsize[0]
-        wall = self.scene.create_actor_builder()
-        whalf = [(fx1 - fx0) / 2 + 0.1, 0.05, 1.5]
-        wall.add_box_collision(half_size=whalf)
-        wall.add_box_visual(half_size=whalf, material=sapien.render.RenderMaterial(
-            base_color=[0.80, 0.78, 0.74, 1.0]))
-        wall.initial_pose = sapien.Pose([(fx0 + fx1) / 2, south - 0.05, 1.5])
-        self.south_wall = wall.build_static(name="south_wall")
+        self.stations = self.zone_scene.build()
+        self._fix_ds_fetch_collision_bits()
+        for name in ("counter", "table"):
+            assert name in self.stations, f"zone scene {self.zone_scene_name} lacks station {name!r}"
         self._load_task_objects()
 
     def _fix_ds_fetch_collision_bits(self):
@@ -250,6 +194,11 @@ class KitchenZonesTask(AssistedGraspTask, BaseEnv):
         p = s["edge"] + right * lateral + inward * depth
         p[2] = s["top"] + height
         return p.astype(np.float32)
+
+    def station_right(self, station: str) -> np.ndarray:
+        """Unit vector to the right of a robot facing ``station`` (horizontal)."""
+        inward = self.stations[station]["inward"]
+        return np.array([inward[1], -inward[0], 0.0])
 
     def station_yaw(self, station: str) -> float:
         return float(self.stations[station]["dock"][2])
@@ -372,7 +321,7 @@ class KitchenZonesTask(AssistedGraspTask, BaseEnv):
 
     def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
         with torch.device(self.device):
-            self.scene_builder.initialize(env_idx)
+            self.zone_scene.initialize(env_idx)
             rng = self._batched_episode_rng[env_idx]
             self._initialize_task(env_idx, rng)
 
