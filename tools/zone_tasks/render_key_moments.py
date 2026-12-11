@@ -80,10 +80,10 @@ def with_cameras(cls, overview_res, close_res):
                 eye = self.station_point(st, 0.0, 0.04, 0.95)
                 target = self.station_point(st, 0.0, 0.30, 0.0)
                 fov = 0.85
-                if st == "shelf":
+                if st == "shelf":  # wide enough for all three sections (+/-0.65 m)
                     eye = self.station_point(st, 0.0, -0.40, 0.31)
                     target = self.station_point(st, 0.0, 0.16, 0.02)
-                    fov = 1.2
+                    fov = 1.55
                 cams.append(CameraConfig(f"{st}_top", sapien_utils.look_at(eye=eye, target=target), cw, ch, fov,
                                          0.01, 100))
                 # Oblique view from the robot's right, robot and workspace together.
